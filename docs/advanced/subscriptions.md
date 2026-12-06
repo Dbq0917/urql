@@ -119,6 +119,40 @@ we return to the `subscriptionExchange` inside `forwardSubscription`.
 
 [Read more about `subscription-transport-ws` on its README.](https://github.com/apollographql/subscriptions-transport-ws/blob/master/README.md)
 
+### Resuming subscriptions
+
+The `subscriptionExchange` can keep a best-effort checkpoint for each subscription.
+When the transport fails, it reconnects with the last cursor and filters duplicate or
+out-of-order events before they reach the client.
+
+```js
+subscriptionExchange({
+  forwardSubscription,
+  checkpoint: {
+    key: 'monitor-wall',
+    getEventId: result => result.data?.event?.id,
+    getCursor: result => result.data?.event?.cursor,
+    applyCursor: (request, cursor) => ({
+      ...request,
+      extensions: {
+        ...request.extensions,
+        after: cursor,
+      },
+    }),
+  },
+});
+```
+
+`getEventId` is used for exact duplicate suppression, while `getCursor` is used for the
+resume position and for rejecting events older than the last delivered one. Checkpoints
+default to `localStorage`, so an interrupted page and other tabs for the same operation
+read the same watermark. Storage reads and writes are best-effort: if storage is
+unavailable or full, results are still delivered and the subscription keeps reconnecting.
+
+For compatibility with a previous single-counter implementation, pass `legacyKey`.
+Numbers, numeric strings, and objects containing `count`, `cursor`, `eventId`, or
+`lastEventId` are accepted as the initial cursor.
+
 ### Using `fetch` for subscriptions
 
 Some GraphQL backends (for example GraphQL Yoga) support built-in transport protocols that

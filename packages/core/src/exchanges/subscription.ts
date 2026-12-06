@@ -17,6 +17,17 @@ import type {
 
 import type { FetchBody } from '../internal';
 import { makeFetchBody } from '../internal';
+import type {
+  SubscriptionCheckpointOptions,
+  SubscriptionCursor,
+  SubscriptionReconnectOptions,
+} from './subscriptionCheckpoint';
+import {
+  applySubscriptionCursor,
+  compareSubscriptionCursors,
+  createSubscriptionCheckpointStore,
+  getSubscriptionEvent,
+} from './subscriptionCheckpoint';
 
 /** An abstract observer-like interface.
  *
@@ -108,6 +119,16 @@ export interface SubscriptionExchangeOpts {
    * When specified, the {@link SubscriptionExchangeOpts.enableAllOperations} flag is disregarded.
    */
   isSubscriptionOperation?: (operation: Operation) => boolean;
+
+  /** Enables resumable subscriptions with best-effort checkpoint persistence.
+   *
+   * @remarks
+   * When configured, the exchange tracks the last event and recently seen event IDs
+   * for each subscription. If the transport fails, the subscription is reconnected
+   * with the last cursor and duplicate or stale events are ignored. Checkpoint writes
+   * are best-effort, so storage failures never prevent results from being emitted.
+   */
+  checkpoint?: SubscriptionCheckpointOptions;
 }
 
 /** Generic subscription exchange factory used to either create an exchange handling just subscriptions or all operation kinds.
@@ -127,20 +148,57 @@ export const subscriptionExchange =
     forwardSubscription,
     enableAllOperations,
     isSubscriptionOperation,
+    checkpoint,
   }: SubscriptionExchangeOpts): Exchange =>
   ({ client, forward }) => {
+    const checkpointStore = checkpoint
+      ? createSubscriptionCheckpointStore(checkpoint)
+      : undefined;
+    const reconnectOptions: SubscriptionReconnectOptions =
+      checkpoint && typeof checkpoint.reconnect === 'object'
+        ? checkpoint.reconnect
+        : {};
+    const isReconnectEnabled = !!checkpoint && checkpoint.reconnect !== false;
+    const reconnectInitialDelay =
+      reconnectOptions.initialDelayMs != null
+        ? reconnectOptions.initialDelayMs
+        : 500;
+    const reconnectMaxDelay =
+      reconnectOptions.maxDelayMs != null
+        ? reconnectOptions.maxDelayMs
+        : 10_000;
+    const reconnectMaxAttempts =
+      reconnectOptions.maxAttempts != null
+        ? reconnectOptions.maxAttempts
+        : Infinity;
+    const reconnectOnComplete = !!reconnectOptions.reconnectOnComplete;
+    const compareCursor =
+      checkpoint && checkpoint.compareCursor
+        ? checkpoint.compareCursor
+        : compareSubscriptionCursors;
+
     const createSubscriptionSource = (
       operation: Operation
     ): Source<OperationResult> => {
-      const observableish = forwardSubscription(
-        makeFetchBody(operation),
-        operation
-      );
-
       return make<OperationResult>(observer => {
         let isComplete = false;
         let sub: Subscription | void;
         let result: OperationResult | void;
+        let reconnectTimer: ReturnType<typeof setTimeout> | void;
+        let reconnectAttempts = 0;
+        let isReconnecting = false;
+        let cursor: SubscriptionCursor | undefined;
+        const seenIds = new Set<string>();
+
+        if (checkpointStore) {
+          const state = checkpointStore.read(operation);
+          cursor = state.cursor;
+          if (state.seenIds) {
+            for (let i = 0; i < state.seenIds.length; i++) {
+              seenIds.add(state.seenIds[i]);
+            }
+          }
+        }
 
         function nextResult(value: ExecutionResult) {
           observer.next(
@@ -150,41 +208,181 @@ export const subscriptionExchange =
           );
         }
 
-        Promise.resolve().then(() => {
+        function acceptResult(value: ExecutionResult): boolean {
+          if (!checkpoint) return true;
+
+          let event: { cursor?: SubscriptionCursor; id?: string } = {};
+          try {
+            event = getSubscriptionEvent(value, operation, checkpoint);
+          } catch (_error) {
+            // Custom cursor extraction must not prevent results from rendering.
+          }
+
+          if (event.id && seenIds.has(event.id)) return false;
+          if (
+            event.cursor !== undefined &&
+            cursor !== undefined &&
+            compareCursor(event.cursor, cursor) <= 0
+          ) {
+            return false;
+          }
+
+          if (event.cursor !== undefined) cursor = event.cursor;
+          if (event.id) seenIds.add(event.id);
+
+          if (checkpointStore && (event.cursor !== undefined || event.id)) {
+            checkpointStore.write(operation, {
+              cursor,
+              seenIds: Array.from(seenIds),
+            });
+          }
+
+          return true;
+        }
+
+        function syncCheckpoint(): void {
+          if (!checkpointStore) return;
+          const state = checkpointStore.read(operation);
+          if (
+            state.cursor !== undefined &&
+            (cursor === undefined || compareCursor(state.cursor, cursor) > 0)
+          ) {
+            cursor = state.cursor;
+          }
+          if (state.seenIds) {
+            for (let i = 0; i < state.seenIds.length; i++) {
+              seenIds.add(state.seenIds[i]);
+            }
+          }
+        }
+
+        function finishComplete(): void {
+          if (isComplete) return;
+          isComplete = true;
+          if (result && result.hasNext) {
+            nextResult({ hasNext: false });
+          } else if (operation.kind === 'subscription') {
+            client.reexecuteOperation(
+              makeOperation('teardown', operation, operation.context)
+            );
+          }
+          observer.complete();
+        }
+
+        function finishError(error: unknown): void {
+          if (isComplete) return;
+          isComplete = true;
+          if (Array.isArray(error)) {
+            // NOTE: This is an exception for transports that deliver `GraphQLError[]`, as part
+            // of the observer’s error callback (may happen as part of `graphql-ws`).
+            // We only check for arrays here, as this is an extremely “unexpected” case as the
+            // shape of `ExecutionResult` is instead strictly defined.
+            nextResult({ errors: error });
+          } else {
+            observer.next(makeErrorResult(operation, error as Error));
+          }
+          observer.complete();
+        }
+
+        function shouldReconnect(error: unknown): boolean {
+          if (!isReconnectEnabled || isComplete) return false;
+          if (reconnectAttempts >= reconnectMaxAttempts) return false;
+          if (!reconnectOptions.retryIf) return true;
+          try {
+            return reconnectOptions.retryIf(error, operation);
+          } catch (_error) {
+            return false;
+          }
+        }
+
+        function reconnect(error: unknown, isError = true): void {
+          if (isReconnecting) return;
+          if (!shouldReconnect(error)) {
+            if (isError) {
+              finishError(error);
+            } else {
+              finishComplete();
+            }
+            return;
+          }
+
+          const attempt = reconnectAttempts++;
+          const delay = Math.min(
+            reconnectInitialDelay * Math.pow(2, attempt),
+            reconnectMaxDelay
+          );
+          isReconnecting = true;
+          reconnectTimer = setTimeout(() => {
+            reconnectTimer = undefined;
+            isReconnecting = false;
+            start();
+          }, delay);
+        }
+
+        function start(): void {
           if (isComplete) return;
 
-          sub = observableish.subscribe({
-            next: nextResult,
-            error(error) {
-              if (Array.isArray(error)) {
-                // NOTE: This is an exception for transports that deliver `GraphQLError[]`, as part
-                // of the observer’s error callback (may happen as part of `graphql-ws`).
-                // We only check for arrays here, as this is an extremely “unexpected” case as the
-                // shape of `ExecutionResult` is instead strictly defined.
-                nextResult({ errors: error });
-              } else {
-                observer.next(makeErrorResult(operation, error));
-              }
-              observer.complete();
-            },
-            complete() {
-              if (!isComplete) {
-                isComplete = true;
-                if (result && result.hasNext) {
-                  nextResult({ hasNext: false });
-                } else if (operation.kind === 'subscription') {
-                  client.reexecuteOperation(
-                    makeOperation('teardown', operation, operation.context)
-                  );
+          syncCheckpoint();
+
+          let request = makeFetchBody(operation);
+          if (checkpoint && cursor !== undefined) {
+            try {
+              request = checkpoint.applyCursor
+                ? checkpoint.applyCursor(request, cursor, operation)
+                : applySubscriptionCursor(request, cursor);
+            } catch (_error) {
+              // A cursor-application error shouldn't take down the subscription.
+            }
+          }
+
+          let observableish: ObservableLike<ExecutionResult>;
+          try {
+            observableish = forwardSubscription(request, operation);
+          } catch (error) {
+            reconnect(error);
+            return;
+          }
+
+          try {
+            sub = observableish.subscribe({
+              next(value) {
+                reconnectAttempts = 0;
+                if (acceptResult(value)) {
+                  nextResult(value);
                 }
-                observer.complete();
-              }
-            },
-          });
+              },
+              error(error) {
+                sub = undefined;
+                if (!Array.isArray(error)) {
+                  reconnect(error);
+                  return;
+                }
+                finishError(error);
+              },
+              complete() {
+                sub = undefined;
+                if (isReconnecting) return;
+                if (reconnectOnComplete) {
+                  reconnect(undefined, false);
+                } else {
+                  finishComplete();
+                }
+              },
+            });
+          } catch (error) {
+            reconnect(error);
+          }
+        }
+
+        Promise.resolve().then(() => {
+          if (!isComplete) {
+            start();
+          }
         });
 
         return () => {
           isComplete = true;
+          if (reconnectTimer !== undefined) clearTimeout(reconnectTimer);
           if (sub) sub.unsubscribe();
         };
       });

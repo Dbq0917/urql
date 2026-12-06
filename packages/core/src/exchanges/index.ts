@@ -18,5 +18,17 @@ export type {
   SubscriptionExchangeOpts,
 } from './subscription';
 
+export type {
+  SubscriptionCheckpointOptions,
+  SubscriptionCheckpointStorage,
+  SubscriptionCursor,
+  SubscriptionReconnectOptions,
+} from './subscriptionCheckpoint';
+
+export {
+  compareSubscriptionCursors,
+  applySubscriptionCursor,
+} from './subscriptionCheckpoint';
+
 export { mapExchange, mapExchange as errorExchange } from './map';
 export type { MapExchangeOpts } from './map';
