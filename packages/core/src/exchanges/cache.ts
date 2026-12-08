@@ -2,7 +2,13 @@
 import { filter, map, merge, pipe, tap } from 'wonka';
 
 import type { Client } from '../client';
-import type { Exchange, Operation, OperationResult } from '../types';
+import type {
+  Exchange,
+  ExchangeIO,
+  Operation,
+  OperationResult,
+  RequestPolicy,
+} from '../types';
 
 import {
   makeOperation,
@@ -10,10 +16,49 @@ import {
   collectTypenames,
   formatDocument,
   makeResult,
+  noop,
 } from '../utils';
 
-type ResultCache = Map<number, OperationResult>;
+interface CachedDocument {
+  result: OperationResult;
+  typenames: string[];
+  hitResult?: OperationResult;
+  hitPolicy?: RequestPolicy;
+  hitResults?: Map<RequestPolicy, OperationResult>;
+}
+
+type ResultCache = Map<number, CachedDocument>;
 type OperationCache = Map<string, Set<number>>;
+
+export interface CacheExchangeStats {
+  cachedDocuments: number;
+  indexedTypeNames: number;
+  typeReferences: number;
+}
+
+const addOperationKey = (
+  operationCache: OperationCache,
+  typeName: string,
+  operationKey: number
+) => {
+  let operations = operationCache.get(typeName);
+  if (!operations) {
+    operations = new Set<number>();
+    operationCache.set(typeName, operations);
+  }
+  operations.add(operationKey);
+};
+
+const removeOperationKey = (
+  operationCache: OperationCache,
+  typeName: string,
+  operationKey: number
+) => {
+  const operations = operationCache.get(typeName);
+  if (!operations) return;
+  operations.delete(operationKey);
+  if (operations.size === 0) operationCache.delete(typeName);
+};
 
 const shouldSkip = ({ kind }: Operation) =>
   kind !== 'mutation' && kind !== 'query';
@@ -60,38 +105,56 @@ export const cacheExchange: Exchange = ({ forward, client, dispatchDebug }) => {
     (operation.context.requestPolicy === 'cache-only' ||
       resultCache.has(operation.key));
 
-  return ops$ => {
+  const cacheExchangeIO: ExchangeIO = ops$ => {
     const cachedOps$ = pipe(
       ops$,
-      filter(op => !shouldSkip(op) && isOperationCached(op)),
+      filter(isOperationCached),
       map(operation => {
-        const cachedResult = resultCache.get(operation.key);
+        const cachedDocument = resultCache.get(operation.key);
+        const cachedResult = cachedDocument ? cachedDocument.result : undefined;
 
-        dispatchDebug({
-          operation,
-          ...(cachedResult
-            ? {
-                type: 'cacheHit',
-                message: 'The result was successfully retrieved from the cache',
-              }
-            : {
-                type: 'cacheMiss',
-                message: 'The result could not be retrieved from the cache',
-              }),
-        });
-
-        let result: OperationResult =
-          cachedResult ||
-          makeResult(operation, {
-            data: null,
+        if (dispatchDebug !== noop) {
+          dispatchDebug({
+            operation,
+            type: cachedResult ? 'cacheHit' : 'cacheMiss',
+            message: cachedResult
+              ? 'The result was successfully retrieved from the cache'
+              : 'The result could not be retrieved from the cache',
           });
+        }
 
-        result = {
-          ...result,
-          operation: addMetadata(operation, {
-            cacheOutcome: cachedResult ? 'hit' : 'miss',
-          }),
-        };
+        let result: OperationResult;
+        if (cachedDocument && cachedResult) {
+          const requestPolicy = operation.context.requestPolicy;
+          let hitResult = cachedDocument.hitResult;
+          if (!hitResult || cachedDocument.hitPolicy !== requestPolicy) {
+            let hitResults = cachedDocument.hitResults;
+            if (!hitResults) {
+              hitResults = new Map<RequestPolicy, OperationResult>();
+              cachedDocument.hitResults = hitResults;
+            }
+
+            hitResult = hitResults.get(requestPolicy);
+            if (!hitResult) {
+              hitResult = {
+                ...cachedResult,
+                operation: addMetadata(operation, { cacheOutcome: 'hit' }),
+              };
+              hitResults.set(requestPolicy, hitResult);
+            }
+            cachedDocument.hitResult = hitResult;
+            cachedDocument.hitPolicy = requestPolicy;
+          }
+          result = hitResult;
+        } else {
+          result = {
+            ...(cachedResult ||
+              makeResult(operation, {
+                data: null,
+              })),
+            operation: addMetadata(operation, { cacheOutcome: 'miss' }),
+          };
+        }
 
         if (operation.context.requestPolicy === 'cache-and-network') {
           result.stale = true;
@@ -103,17 +166,11 @@ export const cacheExchange: Exchange = ({ forward, client, dispatchDebug }) => {
     );
 
     const forwardedOps$ = pipe(
-      merge([
-        pipe(
-          ops$,
-          filter(op => !shouldSkip(op) && !isOperationCached(op)),
-          map(mapTypeNames)
-        ),
-        pipe(
-          ops$,
-          filter(op => shouldSkip(op))
-        ),
-      ]),
+      ops$,
+      filter(operation => !isOperationCached(operation)),
+      map(operation =>
+        shouldSkip(operation) ? operation : mapTypeNames(operation)
+      ),
       map(op => addMetadata(op, { cacheOutcome: 'miss' })),
       filter(
         op => op.kind !== 'query' || op.context.requestPolicy !== 'cache-only'
@@ -149,28 +206,40 @@ export const cacheExchange: Exchange = ({ forward, client, dispatchDebug }) => {
 
           for (let i = 0; i < typenames.length; i++) {
             const typeName = typenames[i];
-            let operations = operationCache.get(typeName);
-            if (!operations)
-              operationCache.set(typeName, (operations = new Set()));
+            const operations = operationCache.get(typeName);
+            if (!operations) continue;
             for (const key of operations.values()) pendingOperations.add(key);
-            operations.clear();
+            operationCache.delete(typeName);
           }
 
           for (const key of pendingOperations.values()) {
-            if (resultCache.has(key)) {
-              operation = (resultCache.get(key) as OperationResult).operation;
+            const cachedDocument = resultCache.get(key);
+            if (cachedDocument) {
+              operation = cachedDocument.result.operation;
               resultCache.delete(key);
               reexecuteOperation(client, operation);
             }
           }
         } else if (operation.kind === 'query' && response.data) {
-          resultCache.set(operation.key, response);
-          for (let i = 0; i < typenames.length; i++) {
-            const typeName = typenames[i];
-            let operations = operationCache.get(typeName);
-            if (!operations)
-              operationCache.set(typeName, (operations = new Set()));
-            operations.add(operation.key);
+          const nextTypenames = Array.from(new Set(typenames));
+          const nextTypeNameSet = new Set(nextTypenames);
+          const previousDocument = resultCache.get(operation.key);
+          const previousTypenames = previousDocument
+            ? previousDocument.typenames
+            : [];
+
+          resultCache.set(operation.key, {
+            result: response,
+            typenames: nextTypenames,
+          });
+
+          for (const typeName of previousTypenames) {
+            if (!nextTypeNameSet.has(typeName)) {
+              removeOperationKey(operationCache, typeName, operation.key);
+            }
+          }
+          for (const typeName of nextTypenames) {
+            addOperationKey(operationCache, typeName, operation.key);
           }
         }
       })
@@ -178,6 +247,21 @@ export const cacheExchange: Exchange = ({ forward, client, dispatchDebug }) => {
 
     return merge([cachedOps$, forwardedOps$]);
   };
+
+  return Object.assign(cacheExchangeIO, {
+    getCacheStats(): CacheExchangeStats {
+      let typeReferences = 0;
+      for (const operations of operationCache.values()) {
+        typeReferences += operations.size;
+      }
+
+      return {
+        cachedDocuments: resultCache.size,
+        indexedTypeNames: operationCache.size,
+        typeReferences,
+      };
+    },
+  });
 };
 
 /** Reexecutes an `Operation` with the `network-only` request policy.
